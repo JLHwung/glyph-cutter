@@ -61,6 +61,7 @@ Useful options:
 | `--size 0` | keep the square at source resolution instead of resizing |
 | `--padding 0.15` | leave more paper around each character |
 | `--format jpeg` | write JPEG instead of PNG |
+| `--mode typeset` | cut supplied line boxes with pixel projection, no models needed |
 | `--pages 1-20` | read a page range |
 | `--max-pages 10` | stop after ten pages |
 | `--device cpu` | run on the CPU |
@@ -85,6 +86,24 @@ A record gives a line box in page pixels, its reading direction and its text:
 model rejects is left out unless `--all` is given. This mode suits a transcription aligned to the
 same page images; it needs the whole line box, not only its text.
 
+## Cut typeset lines without transcription
+
+Movable-type pages can be cut from line boxes alone. No models are loaded: each line strip is
+split by 1D ink projection, and double-column inline annotations (割註 / warichū) are split into
+individual glyphs from pixel geometry, reading the right column before the left.
+
+```sh
+uv run glyph-cutter cut scans/ --mode typeset --lines strips.jsonl --out crops/typeset
+```
+
+```json
+{"file": "page-01.jpg", "page": 1, "box": [412, 180, 620, 1210], "vertical": true}
+```
+
+A `text` field is optional; when present, its length estimates the character pitch. Crop numbers
+follow the line-box file order (warichū still reads right column before left). Each run replaces
+`manifest.jsonl` in `--out`, so use a fresh directory for a new mode or run.
+
 ## Output
 
 ```text
@@ -107,7 +126,8 @@ crops/book/
 ```
 
 `box` is the detected character, `[x, y, w, h]`; `crop` is the square actually cut, `[x, y, side]`.
-`run.json` records the options, model checksums and crop count of the run.
+`run.json` records the options, model checksums and crop count of the run. Typeset rows omit
+`probability`, `kind` and `detections`, and `run.json` records `models` as `null`.
 
 ## How it works
 

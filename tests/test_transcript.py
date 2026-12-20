@@ -53,3 +53,13 @@ def test_for_page_matches_by_file_and_page(tmp_path: Path):
 def test_for_page_ignores_a_record_without_a_locator(tmp_path: Path):
     records = [transcript.Record(None, None, None, Box(0, 0, 10, 10), "一", True)]
     assert transcript.for_page(records, source=tmp_path / "book.pdf", source_id="book", page=1) == []
+
+
+def test_textless_lines_are_allowed_only_for_typeset(tmp_path: Path):
+    path = tmp_path / "lines.jsonl"
+    path.write_text('{"file":"page.png","page":1,"box":[1,2,3,4]}\n', encoding="utf-8")
+    with pytest.raises(transcript.TranscriptError):
+        transcript.load(path)
+    records = transcript.load(path, require_text=False)
+    assert records[0].text == ""
+    assert records[0].box == Box(1, 2, 3, 4)

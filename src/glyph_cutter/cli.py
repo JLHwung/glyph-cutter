@@ -9,7 +9,7 @@ from typing import Annotated
 
 import typer
 
-from . import annotate, crop, layout, models, segment, transcript
+from . import annotate, crop, layout, models, segment, transcript, typeset
 from .classify import Classifier
 from .cut import Cutter
 from .detect import Detector
@@ -69,9 +69,16 @@ def cut_book(
     inputs: Annotated[list[Path], typer.Argument(help="PDF, image, or directory of images")],
     out: Annotated[Path, typer.Option(help="directory for crops, manifest.jsonl and run.json")] = Path("out"),
     mode: Annotated[
-        str, typer.Option(help="page: cut a page with no transcription; lines: cut supplied lines")
+        str,
+        typer.Option(
+            help="page: cut a page with no transcription; lines: cut supplied transcribed lines; "
+            "typeset: cut pixel-only from supplied line boxes"
+        ),
     ] = "page",
-    lines: Annotated[Path | None, typer.Option(help="JSON or JSONL line boxes for --mode lines")] = None,
+    lines: Annotated[
+        Path | None,
+        typer.Option(help="JSON or JSONL line boxes for --mode lines or --mode typeset"),
+    ] = None,
     models_dir: Annotated[
         Path | None, typer.Option("--models", help="directory holding the model files")
     ] = None,
@@ -79,7 +86,10 @@ def cut_book(
     dpi: Annotated[int, typer.Option(min=72, max=1200, help="PDF rendering resolution")] = 300,
     pages: Annotated[str | None, typer.Option(help="pages to read, e.g. 1-5,8")] = None,
     max_pages: Annotated[int | None, typer.Option(help="stop after this many pages")] = None,
-    reading: Annotated[str, typer.Option(help="rtl, ltr or none: the order crops are numbered in")] = "rtl",
+    reading: Annotated[
+        str,
+        typer.Option(help="page mode: rtl, ltr or none: the order crops are numbered in"),
+    ] = "rtl",
     size: Annotated[
         int, typer.Option(min=0, max=4096, help="side of an output crop in pixels; 0 keeps the source square")
     ] = 384,
@@ -131,10 +141,10 @@ def cut_book(
     ] = True,
 ) -> None:
     """Cut characters from the pages of a book into square crops."""
-    if mode not in ("page", "lines"):
-        raise typer.BadParameter(f"mode must be page or lines, got {mode!r}")
-    if mode == "lines" and lines is None:
-        raise typer.BadParameter("--mode lines needs --lines")
+    if mode not in ("page", "lines", "typeset"):
+        raise typer.BadParameter(f"mode must be page, lines or typeset, got {mode!r}")
+    if mode in ("lines", "typeset") and lines is None:
+        raise typer.BadParameter(f"--mode {mode} needs --lines")
     if reading not in ("rtl", "ltr", "none"):
         raise typer.BadParameter(f"reading must be rtl, ltr or none, got {reading!r}")
     if format.lower() not in ("png", "jpeg", "jpg", "webp"):
@@ -145,25 +155,30 @@ def cut_book(
         selected = parse_pages(pages)
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
-    directory = _model_directory(models_dir, fetch)
-    records = transcript.load(lines) if lines is not None else []
+    records = transcript.load(lines, require_text=mode != "typeset") if lines is not None else []
     providers = _providers(device)
     started = time.time()
-    typer.echo(f"models     {directory}")
-    try:
-        detector = Detector(directory / "detector.onnx", score=score, nms=nms, providers=providers)
-        classifier = Classifier(directory / "classifier.onnx", providers=providers)
-    except ModuleNotFoundError as error:
-        if error.name and error.name.startswith("onnxruntime"):
-            typer.echo(
-                "onnxruntime is not installed; install glyph-cutter[cpu] or glyph-cutter[gpu]",
-                err=True,
-            )
-            raise typer.Exit(1) from error
-        raise
-    cutter = Cutter(directory)
-    typer.echo(f"detector   {', '.join(detector.providers())}")
-    typer.echo(f"classifier {', '.join(classifier.providers())}")
+    directory: Path | None = None
+    detector: Detector | None = None
+    classifier: Classifier | None = None
+    cutter: Cutter | None = None
+    if mode != "typeset":
+        directory = _model_directory(models_dir, fetch)
+        typer.echo(f"models     {directory}")
+        try:
+            detector = Detector(directory / "detector.onnx", score=score, nms=nms, providers=providers)
+            classifier = Classifier(directory / "classifier.onnx", providers=providers)
+        except ModuleNotFoundError as error:
+            if error.name and error.name.startswith("onnxruntime"):
+                typer.echo(
+                    "onnxruntime is not installed; install glyph-cutter[cpu] or glyph-cutter[gpu]",
+                    err=True,
+                )
+                raise typer.Exit(1) from error
+            raise
+        cutter = Cutter(directory)
+        typer.echo(f"detector   {', '.join(detector.providers())}")
+        typer.echo(f"classifier {', '.join(classifier.providers())}")
     manifest = crop.Manifest(out)
     crop_count = 0
     page_count = 0
@@ -225,7 +240,8 @@ def cut_book(
                         quality,
                         out,
                     )
-            else:
+            elif mode == "lines":
+                assert detector is not None and classifier is not None and cutter is not None
                 found = detector.boxes_sized(image) if sized else detector.boxes(image)
                 detections = [Detection(box, value) for box, value in found]
                 page_lines = transcript.for_page(
@@ -257,6 +273,34 @@ def cut_book(
                             quality,
                             out,
                         )
+            else:
+                page_lines = transcript.for_page(
+                    records, source=page.source, source_id=page.source_id, page=page.number
+                )
+                if not page_lines:
+                    typer.echo(f"{page.source.name} p{page.number}: no line boxes", err=True)
+                    skipped += 1
+                    continue
+                boxes = typeset.cut_typeset_page(image, page_lines)
+                if not boxes:
+                    typer.echo(f"{page.source.name} p{page.number}: no characters found", err=True)
+                    skipped += 1
+                    continue
+                for index, box in enumerate(boxes, start=1):
+                    crop_count += _write_box(
+                        manifest,
+                        image,
+                        paper,
+                        box,
+                        page,
+                        page_dir,
+                        index,
+                        size,
+                        padding,
+                        format,
+                        quality,
+                        out,
+                    )
             typer.echo(f"{page.source.name} p{page.number:<4} {page_count:>5} pages  {crop_count:>7} crops")
     finally:
         manifest.close(
@@ -281,7 +325,7 @@ def cut_book(
                     "min_prob": min_prob,
                     "accepted_only": accepted_only,
                 },
-                "models": models.describe(directory),
+                "models": models.describe(directory) if directory is not None else None,
                 "sources": [str(path) for path in inputs],
                 "pages": page_count,
                 "crops": crop_count,
@@ -302,6 +346,34 @@ def _common_row(page: Page, image, out: Path, path: Path, square: Box, size: tup
         "crop": [int(square.x), int(square.y), int(square.w)],
         "size": [size[0], size[1]],
     }
+
+
+def _write_box(
+    manifest: crop.Manifest,
+    image,
+    paper,
+    box: Box,
+    page: Page,
+    page_dir: Path,
+    index: int,
+    size: int,
+    padding: float,
+    format: str,
+    quality: int,
+    out: Path,
+) -> int:
+    square_image, square = crop.crop_square(image, box, padding=padding, size=size, paper=paper)
+    path = page_dir / f"{index:04d}.{crop.extension(format)}"
+    crop.save_crop(square_image, path, format=format, quality=quality)
+    manifest.add(
+        {
+            "mode": "typeset",
+            **_common_row(page, image, out, path, square, square_image.size),
+            "index": index,
+            "box": [round(box.x), round(box.y), round(box.w), round(box.h)],
+        }
+    )
+    return 1
 
 
 def _write_piece(

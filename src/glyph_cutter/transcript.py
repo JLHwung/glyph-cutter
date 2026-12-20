@@ -25,8 +25,12 @@ class Record:
     vertical: bool
 
 
-def load(path: str | Path) -> list[Record]:
-    """Every line record of a `.json` array or a `.jsonl` file."""
+def load(path: str | Path, *, require_text: bool = True) -> list[Record]:
+    """Every line record of a `.json` array or a `.jsonl` file.
+
+    Lines for the transcription-alignment mode carry text and require it. The typeset line-strip
+    cutter needs only boxes, so `require_text=False` accepts records with no `text` field.
+    """
     file = Path(path)
     text = file.read_text(encoding="utf-8")
     if not text.strip():
@@ -49,8 +53,8 @@ def load(path: str | Path) -> list[Record]:
             or not all(isinstance(value, (int, float)) for value in box)
         ):
             raise TranscriptError(f"{file}:{number}: box must be [x, y, w, h]")
-        text = row.get("text")
-        if not isinstance(text, str) or not text:
+        text = row.get("text", "")
+        if not isinstance(text, str) or (require_text and not text):
             raise TranscriptError(f"{file}:{number}: text must be a non-empty string")
         page = row.get("page")
         if page is not None and (not isinstance(page, int) or page < 1):
