@@ -11,6 +11,7 @@ this repository is MIT; the weights in a release are CC BY-SA 4.0.
 | `classifier.onnx`, `classes.json` | CAFormer-S18 classifier over 3,429 character classes, used only to score candidate boxes |
 | `frame.json` | logistic regression: the probability that a candidate box frames one character |
 | `gate.json` | logistic regression: accept a placement of a transcribed character |
+| `couvreur_headword_v3.onnx` | optional specialist 1-class ResNet-18 FPN headword detector for Couvreur (1911), fetched with `glyph-cutter fetch --specialist couvreur` (CC0 / PD training data; see `docs/specialized-headword-cutter.md`) |
 
 `frame.json` and `gate.json` are readable JSON: standardised features, weights and a bias. They were
 refitted for this tool on the Glyph Atlas cutter data without the refiner's three quality features,

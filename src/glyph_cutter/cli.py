@@ -9,7 +9,7 @@ from typing import Annotated
 
 import typer
 
-from . import annotate, crop, layout, models, segment, transcript, typeset
+from . import annotate, crop, headwords, layout, models, segment, transcript, typeset
 from .classify import Classifier
 from .cut import Cutter
 from .detect import Detector
@@ -50,10 +50,26 @@ def fetch_models(
     models_dir: Annotated[
         Path | None, typer.Option("--models", help="directory to put the model files in")
     ] = None,
+    specialist: Annotated[
+        str | None,
+        typer.Option("--specialist", help="download a named specialist headword model (e.g. couvreur)"),
+    ] = None,
     force: Annotated[bool, typer.Option("--force/--no-force", help="download every file again")] = False,
 ) -> None:
-    """Download the detector, classifier and cutter models."""
+    """Download the detector, classifier and cutter models, or a named specialist model."""
     target = (models_dir or models.default_directory()).expanduser()
+    if specialist is not None:
+        try:
+            path = models.ensure_specialist(
+                specialist, target, download=True, force=force, progress=models.progress_to_stderr()
+            )
+        except (ValueError, RuntimeError) as error:
+            typer.echo(str(error), err=True)
+            raise typer.Exit(1) from error
+        spec = models.SPECIALISTS[specialist]
+        typer.echo(f"{path.name:<28} {spec['bytes']:>12,} bytes  {str(spec['sha256'])[:12]}")
+        typer.echo(f"specialist in {path}")
+        return
     try:
         models.ensure(target, download=True, force=force, progress=models.progress_to_stderr())
     except RuntimeError as error:
@@ -508,6 +524,134 @@ def annotate_layout(
 ) -> None:
     """Launch a local browser UI to judge and correct page, border and inner-area boxes."""
     annotate.serve(source, out, host=host, port=port, limit=limit, diverse=diverse)
+
+
+@app.command("headwords")
+def cut_headwords(
+    inputs: Annotated[list[Path], typer.Argument(help="PDF, image, or directory of images")],
+    out: Annotated[Path, typer.Option(help="directory for crops, manifest.jsonl and run.json")] = Path("out"),
+    specialist: Annotated[
+        str, typer.Option(help="named specialist headword model (e.g. couvreur)")
+    ] = "couvreur",
+    model_path: Annotated[
+        Path | None, typer.Option("--model", help="local ONNX path overriding --specialist")
+    ] = None,
+    models_dir: Annotated[
+        Path | None, typer.Option("--models", help="directory holding downloaded model files")
+    ] = None,
+    fetch: Annotated[
+        bool, typer.Option("--fetch/--no-fetch", help="download specialist model if absent")
+    ] = False,
+    dpi: Annotated[int, typer.Option(min=72, max=1200, help="PDF rendering resolution")] = 300,
+    pages: Annotated[str | None, typer.Option(help="pages to read, e.g. 1-5,8")] = None,
+    max_pages: Annotated[int | None, typer.Option(help="stop after this many pages")] = None,
+    order: Annotated[
+        str, typer.Option(help="reading order: three-column, ltr, rtl or none")
+    ] = "three-column",
+    score: Annotated[float, typer.Option(min=0.0, max=1.0, help="minimum headword center score")] = 0.45,
+    nms: Annotated[float, typer.Option(min=0.0, max=1.0, help="IoU cutoff for duplicate suppression")] = 0.35,
+    size: Annotated[
+        int, typer.Option(min=0, max=4096, help="side of an output crop in pixels; 0 keeps source square")
+    ] = 0,
+    padding: Annotated[
+        float, typer.Option(min=0.0, max=1.0, help="paper added to each side, as a share of the box")
+    ] = 0.12,
+    format: Annotated[str, typer.Option(help="png, jpeg or webp")] = "png",
+    quality: Annotated[int, typer.Option(min=1, max=100, help="JPEG or WebP quality")] = 92,
+    device: Annotated[str, typer.Option(help="auto, cpu or cuda")] = "auto",
+) -> None:
+    """Cut dictionary headwords (字頭) using a specialized 1-class stride-4 FPN ONNX model."""
+    if order not in ("three-column", "ltr", "rtl", "none"):
+        raise typer.BadParameter(f"order must be three-column, ltr, rtl or none, got {order!r}")
+    if format.lower() not in ("png", "jpeg", "jpg", "webp"):
+        raise typer.BadParameter(f"format must be png, jpeg or webp, got {format!r}")
+    if device not in ("auto", "cpu", "cuda"):
+        raise typer.BadParameter(f"device must be auto, cpu or cuda, got {device!r}")
+    try:
+        selected = parse_pages(pages)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+
+    if model_path is not None:
+        onnx_path = model_path.expanduser()
+        if not onnx_path.is_file():
+            typer.echo(f"model not found: {onnx_path}", err=True)
+            raise typer.Exit(1)
+    else:
+        try:
+            onnx_path = models.ensure_specialist(
+                specialist,
+                models_dir,
+                download=fetch,
+                progress=models.progress_to_stderr() if fetch else None,
+            )
+        except (ValueError, FileNotFoundError, RuntimeError) as error:
+            typer.echo(str(error), err=True)
+            raise typer.Exit(1) from error
+
+    try:
+        detector = headwords.HeadwordDetector(
+            onnx_path,
+            providers=_providers(device),
+            score_threshold=score,
+            nms_iou=nms,
+        )
+    except ModuleNotFoundError as error:
+        if error.name and error.name.startswith("onnxruntime"):
+            typer.echo(
+                "onnxruntime is not installed; install glyph-cutter[cpu] or glyph-cutter[gpu]",
+                err=True,
+            )
+            raise typer.Exit(1) from error
+        raise
+
+    started = time.time()
+    manifest = crop.Manifest(out)
+    crop_count = 0
+    page_count = 0
+    try:
+        for page in iter_pages(inputs, dpi=dpi, pages=selected, max_pages=max_pages):
+            page_count += 1
+            image = page.image
+            paper = crop.paper_colour(image)
+            page_dir = out / "crops" / page.source_id / f"p{page.number:04d}"
+            dets = detector.detect(image, order=order)
+            for index, det in enumerate(dets, start=1):
+                square = crop.square(det.box, image.size, padding=padding)
+                cut_im = crop.cut(image, square, size=size, paper=paper)
+                file_path = crop.save(cut_im, page_dir / f"{index:04d}", fmt=format, quality=quality)
+                manifest.add(
+                    {
+                        "source": str(page.source),
+                        "source_id": page.source_id,
+                        "page": page.number,
+                        "index": index,
+                        "box": list(det.box.rounded()),
+                        "square": list(square.rounded()),
+                        "page_size": list(image.size),
+                        "score": round(det.score, 4),
+                        "crop": str(file_path.relative_to(out)),
+                    }
+                )
+                crop_count += 1
+    finally:
+        manifest.close()
+
+    run_info = {
+        "version": VERSION,
+        "mode": "headwords",
+        "model": str(onnx_path),
+        "pages": page_count,
+        "crops": crop_count,
+        "score": score,
+        "nms": nms,
+        "order": order,
+        "padding": padding,
+        "size": size,
+        "seconds": round(time.time() - started, 2),
+    }
+    (out / "run.json").write_text(json.dumps(run_info, indent=2) + "\n", encoding="utf-8")
+    typer.echo(f"{page_count} pages, {crop_count} headword crops -> {out} ({run_info['seconds']}s)")
 
 
 @app.command("info")

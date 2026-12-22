@@ -86,6 +86,21 @@ A record gives a line box in page pixels, its reading direction and its text:
 model rejects is left out unless `--all` is given. This mode suits a transcription aligned to the
 same page images; it needs the whole line box, not only its text.
 
+## Cut dictionary headwords (specialist models)
+
+For mixed-script movable-type dictionaries where only large Hanzi headwords (字頭) should be cut
+while excluding Latin glosses, inline small Hanzi, section letters and illustrations, fetch a
+book-specific specialist ONNX model and run `headwords`:
+
+```sh
+uv run glyph-cutter fetch --specialist couvreur
+uv run glyph-cutter headwords scans/ --specialist couvreur --out crops/couvreur
+```
+
+See [docs/specialized-headword-cutter.md](docs/specialized-headword-cutter.md) for the 3-stage
+training and hard-negative mining methodology, and `benchmarks/data/couvreur-1911-headwords.json`
+for the 46-page verified dataset (1,110 headword boxes).
+
 ## Cut typeset lines without transcription
 
 Movable-type pages can be cut from line boxes alone. No models are loaded: each line strip is

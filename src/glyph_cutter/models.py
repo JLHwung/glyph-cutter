@@ -39,6 +39,68 @@ FILES: dict[str, dict[str, str | int]] = {
 }
 
 
+#: Optional book-specific specialist ONNX models, downloaded on demand.
+SPECIALIST_RELEASE = "https://github.com/mkpoli/glyph-cutter/releases/download/v0.2.0-couvreur"
+SPECIALISTS: dict[str, dict[str, str | int]] = {
+    "couvreur": {
+        "file": "couvreur_headword_v3.onnx",
+        "release": SPECIALIST_RELEASE,
+        "sha256": "a66587965473ef17f1fb05c0ebff005903a79c434b382e02551daa7dda3185f7",
+        "bytes": 45250642,
+    },
+}
+
+
+def ensure_specialist(
+    name: str,
+    directory: Path | None = None,
+    *,
+    download: bool = False,
+    force: bool = False,
+    progress: Callable[[str, int, int], None] | None = None,
+) -> Path:
+    """Return the verified local path to a named specialist ONNX model."""
+    if name not in SPECIALISTS:
+        raise ValueError(f"unknown specialist {name!r}; expected one of {', '.join(sorted(SPECIALISTS))}")
+    spec = SPECIALISTS[name]
+    filename = str(spec["file"])
+    expected = str(spec["sha256"])
+    url = f"{spec['release']}/{filename}"
+    directory = (directory or default_directory()).expanduser()
+    target = directory / filename
+    if force:
+        target.unlink(missing_ok=True)
+    if not target.is_file():
+        if not download:
+            raise FileNotFoundError(
+                f"missing {filename} in {directory}; run `glyph-cutter fetch --specialist {name}`"
+            )
+        partial = directory / f"{filename}.part"
+        directory.mkdir(parents=True, exist_ok=True)
+        request = urllib.request.Request(url, headers={"User-Agent": f"glyph-cutter/{VERSION}"})
+        with urllib.request.urlopen(request) as response, partial.open("wb") as handle:
+            total = int(response.headers.get("Content-Length") or 0)
+            read = 0
+            while True:
+                block = response.read(1024 * 1024)
+                if not block:
+                    break
+                handle.write(block)
+                read += len(block)
+                if progress is not None:
+                    progress(filename, read, total)
+        if digest(partial) != expected:
+            partial.unlink(missing_ok=True)
+            raise RuntimeError(f"{url}: the download does not match its SHA-256")
+        partial.replace(target)
+    if digest(target) != expected:
+        raise RuntimeError(
+            f"{filename} in {directory} does not match its SHA-256; "
+            f"run `glyph-cutter fetch --specialist {name} --force`"
+        )
+    return target
+
+
 def default_directory() -> Path:
     """Where the weights live: `$GLYPH_CUTTER_MODELS`, or the XDG cache."""
     override = os.environ.get("GLYPH_CUTTER_MODELS")

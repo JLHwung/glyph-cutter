@@ -23,3 +23,14 @@ uv run --group train python training/train_detector.py --config training/detecto
 uv run --group train python training/export_onnx.py <checkpoint> detector.onnx
 uv run --group train python training/sweep_nms.py <checkpoint>
 ```
+
+## Specialized dictionary headword detector (`couvreur_headword_v3.onnx`)
+
+`training/couvreur/` trains a compact 1-class stride-4 ResNet-18 FPN detector for mixed-script
+movable-type dictionaries (see `docs/specialized-headword-cutter.md` and
+`benchmarks/data/couvreur-1911-headwords.json`):
+
+```sh
+uv run --group train python -m training.couvreur.train dataset_v3.json couvreur_headword_v3.safetensors --steps 2000
+uv run --group train python -m training.couvreur.export_onnx couvreur_headword_v3.safetensors couvreur_headword_v3.onnx
+```
