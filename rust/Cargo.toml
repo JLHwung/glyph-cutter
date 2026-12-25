@@ -1,0 +1,49 @@
+[package]
+name = "glyph-cutter"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Cut square character crops out of scanned classical books"
+license = "MIT"
+repository = "https://github.com/mkpoli/glyph-cutter"
+readme = "README.md"
+keywords = ["kuzushiji", "hanzi", "cjk", "paleography", "crops"]
+categories = ["command-line-utilities", "multimedia::images"]
+
+[features]
+default = ["pdf"]
+# PDF input through MuPDF, the engine PyMuPDF wraps. MuPDF is AGPL-3.0.
+pdf = ["dep:mupdf"]
+# The CUDA execution provider of ONNX Runtime.
+cuda = ["ort/cuda"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+# Makes PNG compression use zlib-rs, which is faster than the default backend.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff"] }
+mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"], optional = true }
+ort = "2.0.0-rc.15"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+tiny_http = "0.12"
+turbojpeg = { version = "1.6", default-features = false, features = ["cmake"] }
+unicode-normalization = "0.1"
+ureq = "3"
+webp = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+criterion = "0.8"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+
+[[bench]]
+name = "stages"
+harness = false
+
+# The tests cut whole pages, which takes ten times as long without optimisation.
+[profile.dev]
+opt-level = 1

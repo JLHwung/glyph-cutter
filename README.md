@@ -26,6 +26,17 @@ glyph-cutter fetch
 Python 3.12 or later. `--extra gpu` installs `onnxruntime-gpu`; install one of the two extras, not
 both.
 
+### Rust
+
+[`rust/`](rust/README.md) holds a port of the command line that builds to one program and needs no Python.
+It takes the same options and writes the same manifests and crops.
+
+```sh
+cd rust
+cargo build --release
+./target/release/glyph-cutter fetch
+```
+
 ## Cut a book
 
 ```sh
@@ -180,4 +191,5 @@ tool does not grant rights over a book you do not have.
 uv sync --extra cpu --group dev
 uv run pytest
 uv run ruff check
+cd rust && cargo test
 ```

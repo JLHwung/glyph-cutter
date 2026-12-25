@@ -1,0 +1,5 @@
+# MuPDF carries its own libjpeg 9, whose functions have the names of those in libjpeg-turbo, which reads
+# and writes page images and crops. Linked together under one set of names, one library calls into the
+# other. This is MuPDF's own switch for giving its libjpeg's functions other names; nothing else reads it.
+[env]
+CFLAGS = "-DFZ_HIDE_INTERNAL_JPEG"

@@ -12,3 +12,6 @@ benchmarks/results/
 *.pt
 *.part
 .env
+
+# Rust
+/rust/target/
