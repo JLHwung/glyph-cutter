@@ -32,8 +32,8 @@ CFLAGS=-DFZ_HIDE_INTERNAL_JPEG cargo install --git https://github.com/mkpoli/gly
 | `pdf` (default) | read PDFs with MuPDF. MuPDF is AGPL-3.0: see [Licences](#licences) |
 | `cuda` | run the models on an NVIDIA GPU with `--device auto` or `cuda` |
 
-The `cuda` build needs CUDA 13 and cuDNN 9 on the library path. Where a model cannot run on the GPU, the
-command says why and uses the CPU.
+The `cuda` build needs CUDA 13 and cuDNN 9 on the library path. Each model is tried on the GPU
+when it is loaded; if that fails, the command says why and uses the CPU. A failure later in a run stops it.
 
 `cargo build --release --no-default-features` leaves PDF input out.
 

@@ -158,7 +158,8 @@ impl Classifier {
         if let Some(crop) = crops.iter().find(|crop| crop.width < 1 || crop.height < 1) {
             bail!("crop must have a positive size, got {}x{}", crop.width, crop.height);
         }
-        if self.free && self.models.first().on_gpu() {
+        // One crop is read by itself: padding it would make it part of a larger batch.
+        if self.free && crops.len() > 1 && self.models.first().on_gpu() {
             return self.read_on_gpu(crops);
         }
         let Self { models, classes, size, batch, free } = self;
