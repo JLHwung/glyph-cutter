@@ -75,24 +75,7 @@ def ensure_specialist(
             raise FileNotFoundError(
                 f"missing {filename} in {directory}; run `glyph-cutter fetch --specialist {name}`"
             )
-        partial = directory / f"{filename}.part"
-        directory.mkdir(parents=True, exist_ok=True)
-        request = urllib.request.Request(url, headers={"User-Agent": f"glyph-cutter/{VERSION}"})
-        with urllib.request.urlopen(request) as response, partial.open("wb") as handle:
-            total = int(response.headers.get("Content-Length") or 0)
-            read = 0
-            while True:
-                block = response.read(1024 * 1024)
-                if not block:
-                    break
-                handle.write(block)
-                read += len(block)
-                if progress is not None:
-                    progress(filename, read, total)
-        if digest(partial) != expected:
-            partial.unlink(missing_ok=True)
-            raise RuntimeError(f"{url}: the download does not match its SHA-256")
-        partial.replace(target)
+        _download(url, target, expected, progress)
     if digest(target) != expected:
         raise RuntimeError(
             f"{filename} in {directory} does not match its SHA-256; "
@@ -133,28 +116,27 @@ def verified(directory: Path) -> list[str]:
     return bad
 
 
-def _download(name: str, directory: Path, progress: Callable[[str, int, int], None] | None) -> Path:
-    url = f"{RELEASE}/{name}"
-    target = directory / name
-    partial = directory / f"{name}.part"
-    directory.mkdir(parents=True, exist_ok=True)
+def _download(
+    url: str, target: Path, expected: str, progress: Callable[[str, int, int], None] | None
+) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Another process may be fetching the same file, so each writes its own.
+    partial = target.with_name(f"{target.name}.{os.getpid()}.part")
     request = urllib.request.Request(url, headers={"User-Agent": f"glyph-cutter/{VERSION}"})
-    with urllib.request.urlopen(request) as response, partial.open("wb") as handle:
-        total = int(response.headers.get("Content-Length") or 0)
-        read = 0
-        while True:
-            block = response.read(1024 * 1024)
-            if not block:
-                break
-            handle.write(block)
-            read += len(block)
-            if progress is not None:
-                progress(name, read, total)
-    if digest(partial) != FILES[name]["sha256"]:
+    try:
+        with urllib.request.urlopen(request) as response, partial.open("wb") as handle:
+            total = int(response.headers.get("Content-Length") or 0)
+            read = 0
+            while block := response.read(1024 * 1024):
+                handle.write(block)
+                read += len(block)
+                if progress is not None:
+                    progress(target.name, read, total)
+        if digest(partial) != expected:
+            raise RuntimeError(f"{url}: the download does not match its SHA-256")
+        partial.replace(target)
+    finally:
         partial.unlink(missing_ok=True)
-        raise RuntimeError(f"{url}: the download does not match its SHA-256")
-    partial.replace(target)
-    return target
 
 
 def ensure(
@@ -172,7 +154,7 @@ def ensure(
     absent = missing(directory)
     if absent and download:
         for name in absent:
-            _download(name, directory, progress)
+            _download(f"{RELEASE}/{name}", directory / name, str(FILES[name]["sha256"]), progress)
         absent = missing(directory)
     if absent:
         raise FileNotFoundError(f"missing {', '.join(absent)} in {directory}; run `glyph-cutter fetch`")

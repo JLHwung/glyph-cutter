@@ -93,9 +93,19 @@ pub fn digest(path: &Path) -> Result<String> {
 }
 
 fn download(release: &str, file: &ModelFile, directory: &Path) -> Result<()> {
-    let url = format!("{release}/{}", file.name);
     std::fs::create_dir_all(directory).with_context(|| format!("creating {}", directory.display()))?;
-    let partial = directory.join(format!("{}.part", file.name));
+    // Another process may be fetching the same file, so each writes its own.
+    let partial = directory.join(format!("{}.{}.part", file.name, std::process::id()));
+    let fetched = download_to(&partial, release, file)
+        .and_then(|()| Ok(std::fs::rename(&partial, directory.join(file.name))?));
+    if fetched.is_err() {
+        std::fs::remove_file(&partial).ok();
+    }
+    fetched
+}
+
+fn download_to(partial: &Path, release: &str, file: &ModelFile) -> Result<()> {
+    let url = format!("{release}/{}", file.name);
     let response = ureq::get(&url)
         .header("User-Agent", format!("glyph-cutter/{VERSION}"))
         .call()
@@ -103,7 +113,7 @@ fn download(release: &str, file: &ModelFile, directory: &Path) -> Result<()> {
     let total = response.body().content_length().unwrap_or(0);
     let mut body = response.into_body().into_reader();
     let mut target =
-        std::fs::File::create(&partial).with_context(|| format!("creating {}", partial.display()))?;
+        std::fs::File::create(partial).with_context(|| format!("creating {}", partial.display()))?;
     let mut block = vec![0; 1 << 20];
     let mut progress = Progress { name: file.name, read: 0, total, shown: None };
     loop {
@@ -117,11 +127,9 @@ fn download(release: &str, file: &ModelFile, directory: &Path) -> Result<()> {
     progress.end();
     target.flush()?;
     drop(target);
-    if digest(&partial)? != file.sha256 {
-        std::fs::remove_file(&partial).ok();
+    if digest(partial)? != file.sha256 {
         bail!("{url}: the download does not match its SHA-256");
     }
-    std::fs::rename(&partial, directory.join(file.name))?;
     Ok(())
 }
 
