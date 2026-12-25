@@ -32,6 +32,9 @@ CFLAGS=-DFZ_HIDE_INTERNAL_JPEG cargo install --git https://github.com/mkpoli/gly
 | `pdf` (default) | read PDFs with MuPDF. MuPDF is AGPL-3.0: see [Licences](#licences) |
 | `cuda` | run the models on an NVIDIA GPU with `--device auto` or `cuda` |
 
+The `cuda` build needs CUDA 13 and cuDNN 9 on the library path. Where a model cannot run on the GPU, the
+command says why and uses the CPU.
+
 `cargo build --release --no-default-features` leaves PDF input out.
 
 ## Use
@@ -137,8 +140,9 @@ results recorded from the Python package on a drawn page.
 
 Two things about ONNX Runtime decide whether the port's numbers match to the last bit:
 
-- **The detector's output changes with its thread count.** Each session therefore keeps ONNX Runtime's own
-  number, as in Python.
+- **The detector's output changes with its thread count** on ARM. Each session therefore keeps ONNX
+  Runtime's own number, as in Python. On an x86-64 processor (Ryzen 7 9800X3D) it was the same at 1 to 16
+  threads.
 - **The classifier's output changes for a crop read by itself.** Python reads candidates 32 at a time, so the
   last is alone when their number is one over a multiple of 32. The port reads that one alone, and no other.
 
@@ -154,8 +158,13 @@ Two things about ONNX Runtime decide whether the port's numbers match to the las
 - **Ties in `--mode lines`.** Two placements of a line may cost exactly the same, and the last bit of a sum
   then decides. NumPy's matrix product rounds differently from one platform to the next, and so may pick the
   other placement. Ties are common, for the reason in the next section.
-- **Other processors.** OpenCV rounds some operations differently on ARM and x86-64. The port follows the
-  processor it is built for, but only the ARM build has been compared with Python.
+- **x86-64.** On one full dictionary page, all 2,507 crops and boxes match Python's. The library `ort` links
+  gives other last bits than the ONNX Runtime wheel for the same input: 33 probabilities differ by 1e-6, and
+  12 rows number two equally scored detections the other way round. OpenCV's x86-64 wheels enlarge with
+  Intel IPP, which `headwords` meets on pages under 1,024 px wide: about 4% of values differ by 1.
+- **CUDA** rounds differently from the CPU, in both tools. On small writing the detector's borderline boxes
+  set how far the page is enlarged, so the two may cut a page differently: 830 crops against 861 on part of
+  a dictionary page. With `--no-sized`, 421 of 436 boxes were the same.
 - **PDF pages** are rendered by MuPDF 1.27, and by 1.28 in PyMuPDF 2.1.
 
 ### A quirk kept as it is
