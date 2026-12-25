@@ -114,17 +114,25 @@ def pixels(path: Path) -> np.ndarray:
 
 def runs(python: Path, rust: Path) -> bool:
     """Print how two output directories differ; True when they do not, but for probabilities within 1e-5."""
+    names = ("manifest.jsonl", "layout.jsonl", "run.json")
+    written, others = ({name for name in names if (folder / name).is_file()} for folder in (python, rust))
+    if written != others or not written - {"run.json"}:
+        print(f"  not comparable: {sorted(written)} in {python}, {sorted(others)} in {rust}")
+        return False
     fine = True
-    for name in ("manifest.jsonl", "layout.jsonl"):
-        if not (python / name).exists() and not (rust / name).exists():
+    for name in names[:2]:
+        if name not in written:
             continue
         want, got = rows(python / name), rows(rust / name)
         same = byte_equal = 0
         drift = 0.0
         for a, b in zip(want, got, strict=False):
             byte_equal += a == b
-            drift = max(drift, abs((a.pop("probability", None) or 0) - (b.pop("probability", None) or 0)))
-            same += a == b and list(a) == list(b)
+            keys = list(a) == list(b)
+            p, q = a.pop("probability", None), b.pop("probability", None)
+            if p != q:
+                drift = max(drift, float("inf") if p is None or q is None else abs(p - q))
+            same += a == b and keys
         fine &= len(want) == len(got) == same and drift <= 1e-5
         print(f"  {name}: {len(want)} and {len(got)} rows, {same} the same, {byte_equal} with the same"
               f" probability (largest difference {drift:.1e})")
@@ -138,7 +146,7 @@ def runs(python: Path, rust: Path) -> bool:
         worst = max(worst, away)
     print(f"  images: {len(files)} and {len(theirs)}, {exact} the same (largest difference {worst})")
     fine &= files == theirs and exact == len(files)
-    if (python / "run.json").exists():
+    if "run.json" in written:
         a, b = (json.loads((folder / "run.json").read_text(encoding="utf-8")) for folder in (python, rust))
         a.pop("seconds"), b.pop("seconds")
         print(f"  run.json: {'the same' if a == b else 'differs'}")

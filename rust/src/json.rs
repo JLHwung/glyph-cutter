@@ -28,14 +28,20 @@ pub fn float(value: f64) -> String {
         }
         .into();
     }
-    let scientific = format!("{value:e}");
+    let shortest = format!("{value:e}");
+    // Of two shortest forms equally near the value, Python takes the one that ends in an even digit, as
+    // formatting to a set number of digits does.
+    let decimals = shortest.split('e').next().map_or(0, |digits| digits.trim_start_matches('-').len());
+    let even = format!("{value:.*e}", decimals.saturating_sub(2));
+    let scientific = if even.parse() == Ok(value) { even } else { shortest };
     let (digits, exponent) = scientific.split_once('e').expect("exponent form");
     let exponent: i32 = exponent.parse().expect("an integer exponent");
     if value != 0.0 && !(-4..16).contains(&exponent) {
         let sign = if exponent < 0 { '-' } else { '+' };
         return format!("{digits}e{sign}{:02}", exponent.abs());
     }
-    let plain = format!("{value}");
+    let decimals = digits.split('.').nth(1).map_or(0, str::len) as i32 - exponent;
+    let plain = format!("{value:.*}", decimals.max(0) as usize);
     if plain.contains('.') { plain } else { plain + ".0" }
 }
 
@@ -103,6 +109,10 @@ mod tests {
             (1.5e-7, "1.5e-07"),
             (1e16, "1e+16"),
             (123456789.25, "123456789.25"),
+            (-0.0, "-0.0"),
+            (1234567.0, "1234567.0"),
+            (1236064951833174.0 + 0.25, "1236064951833174.2"),
+            (203744540388312.0 + 0.625, "203744540388312.62"),
         ];
         for (value, text) in cases {
             assert_eq!(float(value), text);

@@ -78,6 +78,23 @@ pub fn expand_user(path: &Path) -> PathBuf {
     }
 }
 
+/// The zero of every set of decimal digits in Unicode; the other nine follow it.
+#[rustfmt::skip]
+const ZEROS: [u32; 68] = [
+    0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50,
+    0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40,
+    0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x11066,
+    0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950,
+    0x11c50, 0x11d50, 0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec,
+    0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0,
+];
+
+/// The value of a decimal digit of any script.
+fn digit(c: char) -> Option<char> {
+    let zero = ZEROS[..ZEROS.partition_point(|&zero| zero <= c as u32)].last()?;
+    char::from_digit(c as u32 - zero, 10)
+}
+
 /// A file name split into text and numbers, so that `page-2` comes before `page-10`.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum NamePart {
@@ -87,12 +104,6 @@ enum NamePart {
 }
 
 fn natural_key(path: &Path) -> Vec<NamePart> {
-    // Scans are often numbered in full-width digits.
-    let digit = |c: char| match c {
-        '0'..='9' => Some(c),
-        '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32),
-        _ => None,
-    };
     let mut parts = vec![NamePart::Text(String::new())];
     for c in file_text(path.file_name()).chars() {
         match (digit(c), parts.last_mut()) {
@@ -239,6 +250,17 @@ mod tests {
         for bad in ["0", "3-1", "0-2", "x", "-1"] {
             assert!(parse_pages(Some(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn digits_of_every_script_are_numbers() {
+        let mut names = ["p١٠.png", "p𝟗.png", "p२.png"].map(PathBuf::from);
+        names.sort_by_key(|name| natural_key(name));
+        assert_eq!(names, ["p२.png", "p𝟗.png", "p١٠.png"].map(PathBuf::from));
+        assert_eq!(
+            ['/', '0', '９', ':', '²', '一'].map(digit),
+            [None, Some('0'), Some('9'), None, None, None]
+        );
     }
 
     #[test]

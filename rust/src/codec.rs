@@ -54,6 +54,7 @@ pub fn decode(bytes: &[u8]) -> Result<Rgb> {
         DynamicImage::ImageLuma16(image) => {
             image.into_raw().iter().flat_map(|&v| [v.min(255) as u8; 3]).collect()
         }
+        DynamicImage::ImageLumaA16(image) => image.pixels().flat_map(|p| [(p[0] >> 8) as u8; 3]).collect(),
         DynamicImage::ImageRgba8(image) => drop_alpha(&image),
         other => other.into_rgb8().into_raw(),
     };
@@ -62,6 +63,25 @@ pub fn decode(bytes: &[u8]) -> Result<Rgb> {
 
 fn drop_alpha(rgba: &[u8]) -> Vec<u8> {
     rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
+}
+
+/// Whether a JPEG's header holds an Adobe marker, however much metadata comes before it.
+fn has_adobe_marker(bytes: &[u8]) -> bool {
+    let mut at = 2;
+    while let Some(&[mark, kind, high, low]) = bytes.get(at..).and_then(|rest| rest.first_chunk()) {
+        match (mark, kind) {
+            // The image data begins, or the file ends.
+            (0xff, 0xda | 0xd9) => return false,
+            (0xff, 0xee) if bytes[at + 4..].starts_with(b"Adobe") => return true,
+            // Markers without a length.
+            (0xff, 0x01 | 0xd0..=0xd8) => at += 2,
+            // Filling before a marker.
+            (0xff, 0xff) => at += 1,
+            (0xff, _) => at += 2 + u16::from_be_bytes([high, low]) as usize,
+            _ => at += 1,
+        }
+    }
+    false
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<Rgb> {
@@ -78,7 +98,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Rgb> {
     reader.decompress(bytes, target)?;
     if cmyk {
         // An Adobe marker means the inks are stored inverted.
-        let inverted = bytes.windows(7).take(1 << 16).any(|w| w == [0xff, 0xee, 0, 14, b'A', b'd', b'o']);
+        let inverted = has_adobe_marker(bytes);
         data = data
             .as_chunks::<4>()
             .0
@@ -137,4 +157,41 @@ pub fn encode_jpeg(
         height: image.height,
         format: turbojpeg::PixelFormat::RGB,
     })?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_grey_with_alpha_keeps_its_high_byte() {
+        let pixels: Vec<u8> =
+            [255u16, 0, 256, 65535, 65535, 9].iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let mut file = Cursor::new(Vec::new());
+        PngEncoder::new(&mut file).write_image(&pixels, 3, 1, ExtendedColorType::La16).unwrap();
+        assert_eq!(decode(&file.into_inner()).unwrap().data, [0, 0, 0, 1, 1, 1, 255, 255, 255]);
+    }
+
+    #[test]
+    fn an_adobe_marker_counts_behind_long_metadata() {
+        let inks: Vec<u8> = (0..16 * 16 * 4).map(|v| v as u8).collect();
+        let near = turbojpeg::Compressor::new()
+            .unwrap()
+            .compress_to_vec(turbojpeg::Image {
+                pixels: &inks[..],
+                width: 16,
+                pitch: 64,
+                height: 16,
+                format: turbojpeg::PixelFormat::CMYK,
+            })
+            .unwrap();
+        assert!(has_adobe_marker(&near));
+        let metadata = [&[0xff, 0xe1, 0xfd, 0xea][..], &[b'x'; 65_000]].concat();
+        let far = [&near[..2], &metadata, &metadata, &near[2..]].concat();
+        assert_eq!(decode(&far).unwrap().data, decode(&near).unwrap().data);
+        let mut other = near;
+        let at = other.windows(5).position(|w| w == b"Adobe").unwrap();
+        other[at] = b'B';
+        assert!(!has_adobe_marker(&other));
+    }
 }

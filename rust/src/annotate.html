@@ -384,11 +384,15 @@ async function saveVerdict(kind) {
     is_spread: state.inner_areas.length > 1,
     note: document.getElementById("noteInp").value.trim(),
   };
-  await fetch("/api/save", {
+  const res = await fetch("/api/save", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+  if (!res.ok) {
+    alert(`${payload.id} was not saved: ${(await res.json()).error}`);
+    return;
+  }
   const found = items.find(i => i.id === state.id);
   if (found) found.status = status;
   updateProgress();

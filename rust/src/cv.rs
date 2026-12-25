@@ -520,7 +520,14 @@ pub fn close(image: &Gray, width: usize, height: usize) -> Gray {
 fn gaussian_mean(image: &Gray, size: usize) -> Vec<u8> {
     let sigma = 0.3 * ((size as f64 - 1.0) * 0.5 - 1.0) + 0.8;
     let half = size / 2;
-    let raw: Vec<f64> = (0..=half).map(|i| (-((i * i) as f64) / (2.0 * sigma * sigma)).exp()).collect();
+    // From the centre outwards. OpenCV has its own weights for the small sizes.
+    let raw: Vec<f64> = match size {
+        3 => vec![2.0, 1.0],
+        5 => vec![6.0, 4.0, 1.0],
+        7 => vec![9.0, 7.0, 3.5, 1.0],
+        9 => vec![60.0, 51.0, 30.0, 13.0, 4.0],
+        _ => (0..=half).map(|i| (-((i * i) as f64) / (2.0 * sigma * sigma)).exp()).collect(),
+    };
     let total = raw[0] + 2.0 * raw[1..].iter().sum::<f64>();
     let kernel: Vec<f32> = raw.iter().map(|v| (v / total) as f32).collect();
     let (w, h) = (image.width, image.height);
@@ -654,4 +661,19 @@ pub fn components(image: &Gray) -> (Vec<u32>, Vec<Component>) {
         }
     }
     (labels, found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_gaussian_means_use_opencvs_own_weights() {
+        let mut image = Gray::new(3, 3, [100]);
+        for corner in [0, 2, 6, 8] {
+            image.data[corner] = 150;
+        }
+        // 100 + 50 / 4 = 112.5, which rounds to the even 112. The formula's weights give 111.
+        assert_eq!(gaussian_mean(&image, 3)[4], 112);
+    }
 }
