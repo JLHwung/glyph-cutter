@@ -14,7 +14,7 @@ import io
 import json
 import threading
 import urllib.parse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,12 +35,34 @@ class Sample:
     image_path: Path
 
 
+def _page_ids(files: list[Path], root: Path) -> list[str]:
+    """Each file's path below `root` without its suffix, or with it where two files would share an id."""
+    stems = [path.relative_to(root).with_suffix("").as_posix() for path in files]
+    count = Counter(stems)
+    return [
+        stem if count[stem] == 1 else path.relative_to(root).as_posix()
+        for stem, path in zip(stems, files, strict=True)
+    ]
+
+
+def _distinct(samples: list[Sample]) -> list[Sample]:
+    """The samples, once no two are known to share an id."""
+    repeated = [sid for sid, count in Counter(sample.id for sample in samples).items() if count > 1]
+    if repeated:
+        raise ValueError(f"several pages have the id {repeated[0]!r}")
+    return samples
+
+
 def load_samples(source: Path, *, limit: int = 40, diverse: bool = True) -> list[Sample]:
     """Load pages from a directory of images or a benchmark JSONL listing."""
     if source.is_dir():
         exts = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
         files = sorted(p for p in source.rglob("*") if p.suffix.lower() in exts)
-        return [Sample(id=p.stem, title=p.parent.name, image_path=p) for p in files[:limit]]
+        samples = [
+            Sample(id=sid, title=p.parent.name, image_path=p)
+            for sid, p in zip(_page_ids(files, source), files, strict=True)
+        ]
+        return _distinct(samples[:limit])
 
     if source.suffix.lower() == ".jsonl":
         base = source.parent
@@ -61,15 +83,17 @@ def load_samples(source: Path, *, limit: int = 40, diverse: bool = True) -> list
             rows = picked
         else:
             rows = rows[:limit]
-        return [
-            Sample(
-                id=str(r["id"]),
-                title=str(r.get("title", "")),
-                image_path=(base / r["image"]).resolve(),
-            )
-            for r in rows
-            if (base / r["image"]).exists()
-        ]
+        return _distinct(
+            [
+                Sample(
+                    id=str(r["id"]),
+                    title=str(r.get("title", "")),
+                    image_path=(base / r["image"]).resolve(),
+                )
+                for r in rows
+                if (base / r["image"]).exists()
+            ]
+        )
 
     if source.is_file():
         return [Sample(id=source.stem, title=source.parent.name, image_path=source)]
@@ -96,13 +120,14 @@ class AnnotationStore:
 
     def save(self, record: dict) -> None:
         with self._lock:
-            self.records[record["id"]] = record
+            records = {**self.records, record["id"]: record}
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(self.path.suffix + ".part")
             with tmp.open("w", encoding="utf-8") as fh:
-                for key in sorted(self.records):
-                    fh.write(json.dumps(self.records[key], ensure_ascii=False) + "\n")
+                for key in sorted(records):
+                    fh.write(json.dumps(records[key], ensure_ascii=False) + "\n")
             tmp.replace(self.path)
+            self.records = records
 
 
 HTML_PAGE = r"""<!doctype html>
@@ -166,6 +191,7 @@ HTML_PAGE = r"""<!doctype html>
   .status-badge.accepted { background: #14532d; color: #86efac; }
   .status-badge.corrected { background: #78350f; color: #fde68a; }
   .status-badge.rejected { background: #7f1d1d; color: #fca5a5; }
+  .problem { color: #fca5a5; font-size: 13px; }
   kbd { background: #2c313d; padding: 1px 5px; border-radius: 4px; font-size: 11px; }
   .keys { font-size: 12px; color: var(--muted); line-height: 1.7; }
 </style>
@@ -183,6 +209,7 @@ HTML_PAGE = r"""<!doctype html>
   </select>
   <span id="bookTitle" class="meta"></span>
   <span id="statusBadge" class="status-badge">unreviewed</span>
+  <span id="problem" class="problem" role="alert"></span>
   <span class="spacer"></span>
   <span id="progress" class="meta"></span>
 </header>
@@ -228,10 +255,21 @@ let items = [], filtered = [], cur = 0;
 let state = null; // {page_size, page_box, gutter_box, inner_areas, has_border, is_spread, note, dirty}
 let activeLayer = "inner0";
 let img = new Image(), imgLoaded = false;
+let loading = 0; // counts page loads, so that a late answer to an earlier one is dropped
 let drag = null; // {mode: 'move'|'handle'|'draw', handle, startX, startY, origBox}
 
 const cv = document.getElementById("cv");
 const ctx = cv.getContext("2d");
+
+function showProblem(text) {
+  document.getElementById("problem").textContent = text;
+}
+
+async function request(url, options) {
+  const res = await fetch(url, options);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
 
 async function init() {
   const res = await fetch("/api/items");
@@ -269,8 +307,19 @@ async function loadItem(idx) {
   badge.textContent = it.status || "unreviewed";
   badge.className = "status-badge " + (it.status || "");
 
-  const res = await fetch(`/api/item/${encodeURIComponent(it.id)}`);
-  const data = await res.json();
+  const load = ++loading;
+  state = null;
+  drag = null;
+  imgLoaded = false;
+  showProblem("");
+  let data;
+  try {
+    data = await request(`/api/item/${encodeURIComponent(it.id)}`);
+  } catch (error) {
+    if (load === loading) showProblem(`Page not loaded: ${error.message}`);
+    return;
+  }
+  if (load !== loading) return;
   state = {
     id: data.id,
     title: data.title,
@@ -290,15 +339,17 @@ async function loadItem(idx) {
   activeLayer = "inner0";
   rebuildLayerButtons();
 
-  imgLoaded = false;
-  img = new Image();
-  img.onload = () => {
-    cv.width = img.naturalWidth;
-    cv.height = img.naturalHeight;
+  const scan = new Image();
+  scan.onload = () => {
+    if (load !== loading) return;
+    img = scan;
+    cv.width = scan.naturalWidth;
+    cv.height = scan.naturalHeight;
     imgLoaded = true;
     render();
   };
-  img.src = `/api/image/${encodeURIComponent(it.id)}`;
+  scan.onerror = () => { if (load === loading) showProblem("Image not loaded"); };
+  scan.src = `/api/image/${encodeURIComponent(it.id)}`;
 }
 
 function innerLabel(i) {
@@ -315,16 +366,25 @@ function innerLabel(i) {
   return `Inner #${i + 1}`;
 }
 
+// Inner boxes in V-RTL reading order (rightmost first).
+function readingOrder() {
+  return state.inner_areas.map((_, i) => i).sort((i, j) => {
+    const a = state.inner_areas[i], b = state.inner_areas[j];
+    return (b[0] + b[2] / 2) - (a[0] + a[2] / 2);
+  });
+}
+
+function selectLayer(key) {
+  activeLayer = key;
+  rebuildLayerButtons();
+  render();
+}
+
 function rebuildLayerButtons() {
   const wrap = document.getElementById("layerButtons");
   wrap.innerHTML = "";
   const layers = [["page", "1: Page", "page"]];
-  // Display in V-RTL reading order (rightmost first).
-  const order = state.inner_areas.map((_, i) => i).sort((i, j) => {
-    const a = state.inner_areas[i], b = state.inner_areas[j];
-    return (b[0] + b[2] / 2) - (a[0] + a[2] / 2);
-  });
-  order.forEach((i, rank) => {
+  readingOrder().forEach((i, rank) => {
     const key = rank < 8 ? `${rank + 2}: ` : "";
     layers.push([`inner${i}`, `${key}${innerLabel(i)}`, "inner"]);
   });
@@ -332,7 +392,7 @@ function rebuildLayerButtons() {
     const b = document.createElement("button");
     b.textContent = label;
     b.className = `pill ${cls}` + (activeLayer === key ? " active" : "");
-    b.onclick = () => { activeLayer = key; rebuildLayerButtons(); render(); };
+    b.onclick = () => { if (state) selectLayer(key); };
     wrap.appendChild(b);
   }
 }
@@ -477,6 +537,7 @@ window.addEventListener("mouseup", () => { drag = null; });
 
 async function saveVerdict(kind) {
   if (!state) return;
+  const saved = state;
   const status = kind === "rejected" ? "rejected" : (state.dirty ? "corrected" : "accepted");
   const payload = {
     id: state.id,
@@ -491,14 +552,21 @@ async function saveVerdict(kind) {
     is_spread: state.inner_areas.length > 1,
     note: document.getElementById("noteInp").value.trim(),
   };
-  await fetch("/api/save", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const found = items.find(i => i.id === state.id);
+  showProblem("");
+  try {
+    await request("/api/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch (error) {
+    showProblem(`${saved.id} not saved: ${error.message}`);
+    return;
+  }
+  const found = items.find(i => i.id === saved.id);
   if (found) found.status = status;
   updateProgress();
+  if (state !== saved) return; // The reviewer has moved to another page.
   if (cur + 1 < filtered.length) loadItem(cur + 1);
   else loadItem(cur);
 }
@@ -578,12 +646,13 @@ window.addEventListener("keydown", e => {
   else if (e.key === "ArrowLeft") loadItem(cur - 1);
   else if (e.key === "s" || e.key === "S") toggleSpread();
   else if (e.key === "r" || e.key === "R") resetAuto();
-  else if (e.key === "1") { activeLayer = "page"; rebuildLayerButtons(); render(); }
-  else if (e.key === "2") { activeLayer = "inner0"; rebuildLayerButtons(); render(); }
-  else if (e.key === "3" && state.inner_areas.length > 1) {
-    activeLayer = "inner1"; rebuildLayerButtons(); render();
+  else if (!state) return;
+  else if (e.key === "1") selectLayer("page");
+  else if (/^[2-9]$/.test(e.key)) {
+    const inner = readingOrder()[Number(e.key) - 2];
+    if (inner !== undefined) selectLayer(`inner${inner}`);
+    else if (e.key === "4" && state.gutter_box) selectLayer("gutter");
   }
-  else if (e.key === "4" && state.gutter_box) { activeLayer = "gutter"; rebuildLayerButtons(); render(); }
 });
 
 init();
@@ -710,7 +779,11 @@ def serve(
                 return
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            store.save(payload)
+            try:
+                store.save(payload)
+            except OSError as error:
+                self._json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
             self._json({"ok": True})
 
     server = ThreadingHTTPServer((host, port), Handler)

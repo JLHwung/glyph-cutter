@@ -3,7 +3,7 @@
 //! Every page starts from `layout::analyze`, so a reviewer accepts a good prediction with one key, drags
 //! the handles of a poor one, or flags it with a note. Every save rewrites the annotation file.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -36,9 +36,33 @@ fn text(name: Option<&std::ffi::OsStr>) -> String {
     name.unwrap_or_default().to_string_lossy().into_owned()
 }
 
-fn sample_of(path: PathBuf) -> Sample {
+fn sample_of(id: String, path: PathBuf) -> Sample {
     let title = text(path.parent().and_then(Path::file_name));
-    Sample { id: text(path.file_stem()), title, image_path: path }
+    Sample { id, title, image_path: path }
+}
+
+/// Each file's path below `root` without its suffix, or with it where two files would share an id.
+fn page_ids(files: &[PathBuf], root: &Path) -> Vec<String> {
+    let id = |path: &Path| {
+        let parts = path.strip_prefix(root).unwrap_or(path).iter();
+        parts.map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")
+    };
+    let stems: Vec<String> = files.iter().map(|path| id(&path.with_extension(""))).collect();
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for stem in &stems {
+        *count.entry(stem).or_default() += 1;
+    }
+    let ids = stems.iter().zip(files);
+    ids.map(|(stem, path)| if count[stem.as_str()] == 1 { stem.clone() } else { id(path) }).collect()
+}
+
+/// The samples, once no two are known to share an id.
+fn distinct(samples: Vec<Sample>) -> Result<Vec<Sample>> {
+    let mut seen = HashSet::new();
+    if let Some(repeated) = samples.iter().find(|sample| !seen.insert(&sample.id)) {
+        bail!("several pages have the id '{}'", repeated.id);
+    }
+    Ok(samples)
 }
 
 fn images_under(directory: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
@@ -80,8 +104,10 @@ pub fn load_samples(source: &Path, limit: usize, diverse: bool) -> Result<Vec<Sa
         let mut files = Vec::new();
         images_under(source, &mut files)?;
         files.sort();
-        files.truncate(limit);
-        return Ok(files.into_iter().map(sample_of).collect());
+        let ids = page_ids(&files, source);
+        return distinct(
+            ids.into_iter().zip(files).take(limit).map(|(id, path)| sample_of(id, path)).collect(),
+        );
     }
     if source.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("jsonl")) {
         let base = source.parent().unwrap_or(Path::new(""));
@@ -101,10 +127,10 @@ pub fn load_samples(source: &Path, limit: usize, diverse: bool) -> Result<Vec<Sa
                 samples.push(Sample { id: plain(id), title, image_path });
             }
         }
-        return Ok(samples);
+        return distinct(samples);
     }
     if source.is_file() {
-        return Ok(vec![sample_of(source.to_owned())]);
+        return Ok(vec![sample_of(text(source.file_stem()), source.to_owned())]);
     }
     bail!("Source not found: {}", source.display())
 }
@@ -133,10 +159,22 @@ impl Store {
         Ok(Self { path: path.to_owned(), records })
     }
 
-    /// Adds a record, replacing the one with its id, and rewrites the file.
+    /// Adds a record, replacing the one with its id, and rewrites the file. A record that could not be
+    /// written is not kept.
     pub fn save(&mut self, record: Value) -> Result<()> {
         let id = record["id"].as_str().context("a record needs an id")?.to_owned();
-        self.records.insert(id, record);
+        let previous = self.records.insert(id.clone(), record);
+        let written = self.write();
+        if written.is_err() {
+            match previous {
+                Some(previous) => self.records.insert(id, previous),
+                None => self.records.remove(&id),
+            };
+        }
+        written
+    }
+
+    fn write(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -201,9 +239,8 @@ impl Site {
         Self { samples, store: Mutex::new(store), layouts: Cache::new(), images: Cache::new() }
     }
 
-    /// The page with an id: the last, where several share one.
     fn sample(&self, id: &str) -> Option<&Sample> {
-        self.samples.iter().rev().find(|sample| sample.id == id)
+        self.samples.iter().find(|sample| sample.id == id)
     }
 
     pub fn get(&self, url: &str) -> Result<Answer> {
@@ -370,6 +407,38 @@ mod tests {
             [("b", 1), ("b", 2), ("a", 3), ("b", 4)].map(|(title, id)| json!({"title": title, "id": id}));
         let ids: Vec<_> = round_robin(rows.to_vec(), 3).iter().map(|row| row["id"].clone()).collect();
         assert_eq!(ids, [3, 1, 2]);
+    }
+
+    #[test]
+    fn pages_of_the_same_name_have_their_own_ids() {
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["a/p1.png", "b/p1.png", "b/p2.jpg", "b/p2.png", "c.d.png"] {
+            let path = folder.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let ids = |limit| -> Vec<String> {
+            load_samples(folder.path(), limit, true).unwrap().into_iter().map(|sample| sample.id).collect()
+        };
+        assert_eq!(ids(40), ["a/p1", "b/p1", "b/p2.jpg", "b/p2.png", "c.d"]);
+        assert_eq!(ids(3), ["a/p1", "b/p1", "b/p2.jpg"]);
+        let listing = folder.path().join("pages.jsonl");
+        std::fs::write(&listing, "{\"id\": 1, \"image\": \"a/p1.png\"}\n".repeat(2)).unwrap();
+        let error = load_samples(&listing, 40, true).unwrap_err().to_string();
+        assert_eq!(error, "several pages have the id '1'");
+    }
+
+    #[test]
+    fn a_verdict_that_was_not_written_is_not_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let out = folder.path().join("annotations.jsonl");
+        let mut store = Store::open(&out).unwrap();
+        store.save(json!({"id": "a", "status": "accepted"})).unwrap();
+        // A directory in the partial file's place stops the write.
+        std::fs::create_dir(folder.path().join("annotations.jsonl.part")).unwrap();
+        assert!(store.save(json!({"id": "a", "status": "rejected"})).is_err());
+        assert!(store.save(json!({"id": "b", "status": "accepted"})).is_err());
+        assert_eq!(store.records, Store::open(&out).unwrap().records);
     }
 
     #[test]

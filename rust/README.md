@@ -119,7 +119,7 @@ What was compared with the Python package on an Apple M1 Max, with NumPy 2.5.5, 
 | `cut` on windows whose last candidate Python reads by itself | all 91 rows and crops identical |
 | `layout` on six pages, and on a three-page PDF | every row and overlay identical |
 | `headwords` on three dictionary pages | all 84 boxes and scores those of the Python detector |
-| `annotate` | the same answers, thumbnail and saved file |
+| `annotate` | the same page, answers, thumbnail and saved file |
 | each image operation, on every RGB colour | identical |
 
 A crop is identical when its pixels are. The files' bytes may differ.
@@ -153,8 +153,6 @@ Two things about ONNX Runtime decide whether the port's numbers match to the las
 - **`headwords`** works here. In the Python package the command stops with an error: it calls
   functions that `crop.py` does not have. The port writes the rows that code describes, and its detections
   match the Python detector's.
-- **`annotate`** says so when a page could not be saved, and stays on it. The Python tool stays on it too, but
-  says nothing.
 - **Help and error texts** are laid out differently. Exit codes are the same: 2 for a bad option, 1 for a
   failed run.
 - **Ties in `--mode lines`.** Two placements of a line may cost exactly the same, and the last bit of a sum
