@@ -278,7 +278,7 @@ impl Detector {
             }
         }
         Ok(Self {
-            models: Sessions::load(path, device, SESSIONS, None)?,
+            models: Sessions::load(path, device, SESSIONS, None, [1, 3, TILE, TILE])?,
             score: score as f32,
             nms: nms as f32,
         })

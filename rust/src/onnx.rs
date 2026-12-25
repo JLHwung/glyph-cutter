@@ -48,8 +48,30 @@ fn environment() -> Result<&'static Environment> {
 }
 
 impl Model {
-    /// Loads a model onto `threads` threads, or as many as ONNX Runtime chooses.
-    pub fn load(path: &Path, device: Device, threads: Option<usize>) -> Result<Self> {
+    /// Loads a model, on the GPU where `device` allows it and a trial run succeeds there.
+    ///
+    /// On the CPU it has `threads` threads, or as many as ONNX Runtime chooses. `trial` is an input shape,
+    /// which gives way to the sides the model fixes. ONNX Runtime finds out that cuDNN is missing, or the GPU's memory taken, only when
+    /// it first runs a model; the shape that will be used most also prepares the GPU for it.
+    pub fn load(path: &Path, device: Device, threads: Option<usize>, trial: [usize; 4]) -> Result<Self> {
+        if on_gpu(device) {
+            let tried = Self::open(path, true, None).and_then(|mut model| {
+                let mut trial = trial;
+                for (side, fixed) in trial.iter_mut().zip(&model.input_shape) {
+                    *side = fixed.unwrap_or(*side);
+                }
+                model.run(trial, &vec![0.0; trial.iter().product()])?;
+                Ok(model)
+            });
+            match tried {
+                Ok(model) => return Ok(model),
+                Err(error) => eprintln!("CUDA cannot run {}, using the CPU: {error:#}", path.display()),
+            }
+        }
+        Self::open(path, false, threads)
+    }
+
+    fn open(path: &Path, gpu: bool, threads: Option<usize>) -> Result<Self> {
         let mut providers = vec!["CPUExecutionProvider"];
         let builder = Session::builder(environment()?)?;
         let builder = builder
@@ -61,7 +83,8 @@ impl Model {
         if let Some(threads) = threads {
             builder = builder.with_intra_threads(threads).map_err(|error| anyhow!("{error}"))?;
         }
-        if on_gpu(device) && cuda(&mut builder) {
+        if gpu {
+            cuda(&mut builder)?;
             providers.insert(0, "CUDAExecutionProvider");
         }
         let session =
@@ -72,6 +95,10 @@ impl Model {
             _ => Vec::new(),
         };
         Ok(Self { path: path.to_owned(), session, input_shape, providers })
+    }
+
+    pub fn on_gpu(&self) -> bool {
+        self.providers[0] == "CUDAExecutionProvider"
     }
 
     /// Every output of the model for one input batch.
@@ -106,18 +133,29 @@ impl Sessions {
     ///
     /// Only the first session is waited for. ONNX Runtime loads one at a time, and the others have the
     /// time the first page takes to be read and searched.
-    pub fn load(path: &Path, device: Device, count: usize, threads: Option<usize>) -> Result<Self> {
-        let (count, threads) = if on_gpu(device) { (1, None) } else { (count, threads) };
-        let models = vec![Model::load(path, device, threads)?];
+    pub fn load(
+        path: &Path,
+        device: Device,
+        count: usize,
+        threads: Option<usize>,
+        trial: [usize; 4],
+    ) -> Result<Self> {
+        let first = Model::load(path, device, threads, trial)?;
+        let count = if first.on_gpu() { 1 } else { count };
+        let models = vec![first];
         let others = (count > 1).then(|| {
             let path = path.to_owned();
-            std::thread::spawn(move || (1..count).map(|_| Model::load(&path, device, threads)).collect())
+            std::thread::spawn(move || (1..count).map(|_| Model::open(&path, false, threads)).collect())
         });
         Ok(Self { models, others, count })
     }
 
     pub fn first(&self) -> &Model {
         &self.models[0]
+    }
+
+    pub fn first_mut(&mut self) -> &mut Model {
+        &mut self.models[0]
     }
 
     pub fn count(&self) -> usize {
@@ -162,12 +200,14 @@ fn on_gpu(_device: Device) -> bool {
 }
 
 #[cfg(feature = "cuda")]
-fn cuda(builder: &mut ort::session::builder::SessionBuilder) -> bool {
-    use ort::ep::{CUDA, ExecutionProvider};
-    CUDA::default().build().error_on_failure().register(builder).is_ok()
+fn cuda(builder: &mut ort::session::builder::SessionBuilder) -> Result<()> {
+    use ort::ep::{CUDA, ExecutionProvider, cuda::ConvAlgorithmSearch};
+    // ONNX Runtime's own choice times every algorithm for each new input shape, which takes seconds.
+    let provider = CUDA::default().with_conv_algorithm_search(ConvAlgorithmSearch::Heuristic);
+    provider.register(builder).map_err(|error| anyhow!("{error}"))
 }
 
 #[cfg(not(feature = "cuda"))]
-fn cuda(_builder: &mut ort::session::builder::SessionBuilder) -> bool {
-    false
+fn cuda(_builder: &mut ort::session::builder::SessionBuilder) -> Result<()> {
+    Err(anyhow!("this build has no CUDA support"))
 }

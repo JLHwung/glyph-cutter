@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use crate::onnx::{Device, Sessions};
+use crate::onnx::{Device, Model, Sessions};
 use crate::pool::cores;
 use crate::raster::{Filter, Gray, Rgb};
 
@@ -20,6 +20,8 @@ const STD: f32 = 0.226;
 /// first is the Python package's number, which decides when a crop is left by itself.
 const CHUNK: usize = 32;
 const SHARED_CHUNK: usize = 8;
+/// Crops in every run on a GPU, which prepares itself anew for each batch size it meets.
+const GPU_CHUNK: usize = 64;
 /// The most sessions that read crops side by side. Each takes about 130 MB.
 const SESSIONS: usize = 4;
 
@@ -103,12 +105,22 @@ impl Classifier {
         // One session makes poor use of many cores, and the model's output is the same however they are
         // divided.
         let sessions = (cores() / 2).clamp(1, SESSIONS);
-        let models = Sessions::load(path, device, sessions, Some((cores() / sessions).max(1)))?;
+        let models = Sessions::load(
+            path,
+            device,
+            sessions,
+            Some((cores() / sessions).max(1)),
+            [GPU_CHUNK, 3, SIZE, SIZE],
+        )?;
         let model = models.first();
         let side = |index: usize| model.input_shape.get(index).copied().flatten().filter(|&side| side > 0);
         let size = side(2).filter(|_| model.input_shape.len() == 4).unwrap_or(SIZE);
         let free = side(0).is_none();
-        let batch = side(0).unwrap_or(if models.count() > 1 { SHARED_CHUNK } else { CHUNK });
+        let batch = side(0).unwrap_or(match models.count() {
+            _ if model.on_gpu() => GPU_CHUNK,
+            1 => CHUNK,
+            _ => SHARED_CHUNK,
+        });
         Ok(Self { models, classes, size, batch, free })
     }
 
@@ -146,6 +158,9 @@ impl Classifier {
         if let Some(crop) = crops.iter().find(|crop| crop.width < 1 || crop.height < 1) {
             bail!("crop must have a positive size, got {}x{}", crop.width, crop.height);
         }
+        if self.free && self.models.first().on_gpu() {
+            return self.read_on_gpu(crops);
+        }
         let Self { models, classes, size, batch, free } = self;
         let (classes, size) = (classes.len(), *size);
         let chunks: Vec<&[&Rgb]> = if *free {
@@ -155,37 +170,86 @@ impl Classifier {
         };
         let rows = models.share(chunks.len(), |model, at| {
             let chunk = chunks[at];
-            let mut input = Vec::with_capacity(chunk.len() * 3 * size * size);
-            for crop in chunk {
-                let grey = preprocess(crop, size);
-                let start = input.len();
-                input.extend(grey.data.iter().map(|&v| (v as f32 / 255.0 - MEAN) / STD));
-                let plane = start..input.len();
-                input.extend_from_within(plane.clone());
-                input.extend_from_within(plane);
+            let plane = size * size;
+            let mut input = vec![0.0; chunk.len() * 3 * plane];
+            for (crop, planes) in chunk.iter().zip(input.chunks_exact_mut(3 * plane)) {
+                normalise(crop, size, planes);
             }
-            let outputs = model.run([chunk.len(), 3, size, size], &input)?;
-            let probs = outputs.iter().find(|output| output.name == "probs");
-            let logits = outputs.iter().find(|output| output.name.contains("logit"));
-            let Some(values) = probs.or(logits).or(outputs.first()) else {
-                bail!("{}: the model returns nothing", model.path.display());
-            };
-            let width = values.data.len() / chunk.len();
-            if width != classes {
-                bail!(
-                    "{}: the model returns {width} classes and classes.json names {}",
-                    model.path.display(),
-                    classes
-                );
-            }
-            let rows = values.data.chunks_exact(width).map(|row| match probs {
-                Some(_) => row.iter().map(|&v| v as f64).collect(),
-                None => softmax(row),
-            });
-            Ok(rows.collect::<Vec<_>>())
+            rows_of(model, chunk.len(), chunk.len(), size, classes, &input)
         })?;
         Ok(rows.into_iter().flatten().collect())
     }
+
+    /// As `read`, in batches of one size. Every core prepares crops while the GPU reads those before them.
+    fn read_on_gpu(&mut self, crops: &[&Rgb]) -> Result<Vec<Vec<f64>>> {
+        let Self { models, classes, size, batch, .. } = self;
+        let (classes, size, batch) = (classes.len(), *size, *batch);
+        let model = models.first_mut();
+        std::thread::scope(|scope| {
+            let (sender, ready) = std::sync::mpsc::sync_channel(2);
+            scope.spawn(move || {
+                let planes = 3 * size * size;
+                for chunk in crops.chunks(batch) {
+                    let mut input = vec![0.0; batch * planes];
+                    let share = chunk.len().div_ceil(cores());
+                    std::thread::scope(|scope| {
+                        for (crops, input) in chunk.chunks(share).zip(input.chunks_mut(share * planes)) {
+                            scope.spawn(move || {
+                                for (crop, planes) in crops.iter().zip(input.chunks_exact_mut(planes)) {
+                                    normalise(crop, size, planes);
+                                }
+                            });
+                        }
+                    });
+                    // The reader stops listening when a run fails.
+                    if sender.send((chunk.len(), input)).is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut rows = Vec::with_capacity(crops.len());
+            for (count, input) in ready {
+                rows.extend(rows_of(model, count, batch, size, classes, &input)?);
+            }
+            Ok(rows)
+        })
+    }
+}
+
+/// Writes a crop as the three equal planes the model takes.
+fn normalise(crop: &Rgb, size: usize, planes: &mut [f32]) {
+    let grey = preprocess(crop, size);
+    let (first, others) = planes.split_at_mut(size * size);
+    for (slot, &value) in first.iter_mut().zip(&grey.data) {
+        *slot = (value as f32 / 255.0 - MEAN) / STD;
+    }
+    others.chunks_exact_mut(size * size).for_each(|plane| plane.copy_from_slice(first));
+}
+
+/// The probabilities of the first `count` crops of a batch.
+fn rows_of(
+    model: &mut Model,
+    count: usize,
+    batch: usize,
+    size: usize,
+    classes: usize,
+    input: &[f32],
+) -> Result<Vec<Vec<f64>>> {
+    let outputs = model.run([batch, 3, size, size], input)?;
+    let probs = outputs.iter().find(|output| output.name == "probs");
+    let logits = outputs.iter().find(|output| output.name.contains("logit"));
+    let Some(values) = probs.or(logits).or(outputs.first()) else {
+        bail!("{}: the model returns nothing", model.path.display());
+    };
+    let width = values.data.len() / batch;
+    if width != classes {
+        bail!("{}: the model returns {width} classes and classes.json names {classes}", model.path.display());
+    }
+    let rows = values.data.chunks_exact(width).take(count).map(|row| match probs {
+        Some(_) => row.iter().map(|&v| v as f64).collect(),
+        None => softmax(row),
+    });
+    Ok(rows.collect())
 }
 
 #[cfg(test)]

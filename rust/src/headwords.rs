@@ -128,7 +128,7 @@ pub struct HeadwordDetector {
 
 impl HeadwordDetector {
     pub fn load(path: &Path, score: f64, nms: f64, device: Device) -> Result<Self> {
-        Ok(Self { model: Model::load(path, device, None)?, score, nms })
+        Ok(Self { model: Model::load(path, device, None, [1, 3, TARGET_WIDTH, TARGET_WIDTH])?, score, nms })
     }
 
     /// The headwords of a page, in `order`.
