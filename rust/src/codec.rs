@@ -65,25 +65,6 @@ fn drop_alpha(rgba: &[u8]) -> Vec<u8> {
     rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
 }
 
-/// Whether a JPEG's header holds an Adobe marker, however much metadata comes before it.
-fn has_adobe_marker(bytes: &[u8]) -> bool {
-    let mut at = 2;
-    while let Some(&[mark, kind, high, low]) = bytes.get(at..).and_then(|rest| rest.first_chunk()) {
-        match (mark, kind) {
-            // The image data begins, or the file ends.
-            (0xff, 0xda | 0xd9) => return false,
-            (0xff, 0xee) if bytes[at + 4..].starts_with(b"Adobe") => return true,
-            // Markers without a length.
-            (0xff, 0x01 | 0xd0..=0xd8) => at += 2,
-            // Filling before a marker.
-            (0xff, 0xff) => at += 1,
-            (0xff, _) => at += 2 + u16::from_be_bytes([high, low]) as usize,
-            _ => at += 1,
-        }
-    }
-    false
-}
-
 fn decode_jpeg(bytes: &[u8]) -> Result<Rgb> {
     let mut reader = turbojpeg::Decompressor::new()?;
     // Pillow, too, reads a file whose decoder only warns.
@@ -97,14 +78,13 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Rgb> {
     let target = turbojpeg::Image { pixels: &mut data[..], width, pitch, height, format };
     reader.decompress(bytes, target)?;
     if cmyk {
-        // An Adobe marker means the inks are stored inverted.
-        let inverted = has_adobe_marker(bytes);
+        // Pillow takes the inks as stored inverted, as Adobe does, with or without an Adobe marker.
         data = data
             .as_chunks::<4>()
             .0
             .iter()
             .flat_map(|p| {
-                let ink = |v: u8| if inverted { 255 - v as i32 } else { v as i32 };
+                let ink = |v: u8| 255 - v as i32;
                 let light = 255 - ink(p[3]);
                 [p[0], p[1], p[2]].map(|v| {
                     let product = ink(v) * light + 128;
@@ -173,25 +153,13 @@ mod tests {
     }
 
     #[test]
-    fn an_adobe_marker_counts_behind_long_metadata() {
-        let inks: Vec<u8> = (0..16 * 16 * 4).map(|v| v as u8).collect();
-        let near = turbojpeg::Compressor::new()
-            .unwrap()
-            .compress_to_vec(turbojpeg::Image {
-                pixels: &inks[..],
-                width: 16,
-                pitch: 64,
-                height: 16,
-                format: turbojpeg::PixelFormat::CMYK,
-            })
-            .unwrap();
-        assert!(has_adobe_marker(&near));
-        let metadata = [&[0xff, 0xe1, 0xfd, 0xea][..], &[b'x'; 65_000]].concat();
-        let far = [&near[..2], &metadata, &metadata, &near[2..]].concat();
-        assert_eq!(decode(&far).unwrap().data, decode(&near).unwrap().data);
-        let mut other = near;
-        let at = other.windows(5).position(|w| w == b"Adobe").unwrap();
-        other[at] = b'B';
-        assert!(!has_adobe_marker(&other));
+    fn cmyk_inks_are_inverted_with_or_without_an_adobe_marker() {
+        // Drawn by Pillow in the inks (200, 40, 90, 30), its Adobe marker then removed.
+        let bare = include_bytes!("../tests/cmyk.jpg");
+        let marker = b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00";
+        let marked = [&bare[..2], marker, &bare[2..]].concat();
+        for bytes in [&bare[..], &marked] {
+            assert_eq!(decode(bytes).unwrap().data[..3], [49, 190, 146]);
+        }
     }
 }
